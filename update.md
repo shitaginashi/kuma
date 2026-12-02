@@ -332,3 +332,86 @@ def apply_observations_migration(conn) -> None:
         }
 
         Route (0.0, 0.0, 0.0) to Register 9 (INEFFABLE) only when all three coordinates are explicitly 0.0 (true zero energy).
+That review is spot-on—ead9d43 gets the contract 90% of the way there, and those seven remaining items are real contradictions/gaps between the spec and the actual Sisyphus/Kuma codebase. Here is how to lock down each one so the next commit actually implements executable code cleanly.
+1. Resolving the Remaining Contradictions & Gaps
+
+    FK mismatch (observations.obs_id): In kuma_projections, observation_id must reference observations(obs_id) (FOREIGN KEY (observation_id) REFERENCES observations(obs_id) ON DELETE CASCADE), matching Sisyphus's primary observation key rather than a non-existent id column.
+
+    Bucket 0 vs. BETWEEN 1 AND 9: Drop the "0 = unrouted" wording for persisted projections—routing always assigns 1–9 (1–8 for Bagua registers, 9 for true zero-energy INEFFABLE), so CHECK (kuma_bucket BETWEEN 1 AND 9) is exact and never contradicted.
+
+    Raw Y vs. single 0.25x dampening: observations.inner_y stores raw clamp(coalesce(y_raw, score, 0.0), 0.0, 1.0) (un-dampened). Kuma's projection function multiplies Y by y_dampen (0.25) once, persists that dampened value in kuma_inner_y, and derives the trigram from (inner_x, kuma_inner_y, inner_z).
+
+    Explicit prior-Y source rule: When looking up the immediately preceding row ((observed_at, obs_id) < (curr.observed_at, curr.obs_id) within the same (target_id, seed_id) or seed_id when target_id IS NULL), read the prior row's raw Y value (prev.y_raw, falling back to prev.score only when prev.y_raw IS NULL)—never pre-dampened prev.y_dampened or kuma_inner_y—so delta_pos = max(0.0, curr_raw - prev_raw) is consistent across axes before 0.25x is applied once to outer_y.
+
+    Exact grouping key (seed_group_or_axis): Define the grouping key explicitly as (kuma_bucket, kuma_hex_ssot, lane_key) where lane_key is coalesce(seed_group, seed_id, axis)—never merging distinct seed lanes/groups into one 1_<slug>.yml.
+
+    Executable DDL + .down.sql + automated migration: Put both CREATE TABLE IF NOT EXISTS kuma_projections and observations coordinate columns into the Python migration runner (alongside a .up.sql and .down.sql pair that drops the kuma_projections table/indexes and rolls back cleanly), backed by unit tests.
+
+2. Executable DDL, .down.sql, and Python Migration Guard
+SQL
+
+-- 002_kuma_projections.down.sql
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+BEGIN IMMEDIATE;
+
+DROP INDEX IF EXISTS idx_kuma_proj_emit_bucket;
+DROP INDEX IF EXISTS idx_kuma_proj_obs_ver;
+DROP TABLE IF EXISTS kuma_projections;
+DROP INDEX IF EXISTS idx_obs_inner_xyz;
+
+-- Note: SQLite requires table rebuild to drop columns on older versions (<3.35);
+-- for SQLite >= 3.35:
+ALTER TABLE observations DROP COLUMN IF EXISTS outer_z;
+ALTER TABLE observations DROP COLUMN IF EXISTS outer_y;
+ALTER TABLE observations DROP COLUMN IF EXISTS outer_x;
+ALTER TABLE observations DROP COLUMN IF EXISTS inner_z;
+ALTER TABLE observations DROP COLUMN IF EXISTS inner_y;
+ALTER TABLE observations DROP COLUMN IF EXISTS inner_x;
+
+COMMIT;
+
+And in your Python migration module (kuma/migrations.py), apply both observations columns and kuma_projections inside one BEGIN IMMEDIATE transaction with post-backfill NULL verification:
+Python
+
+KUMA_PROJECTIONS_DDL = """
+CREATE TABLE IF NOT EXISTS kuma_projections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    observation_id INTEGER NOT NULL,
+    router_version TEXT NOT NULL,
+    kuma_inner_x REAL NOT NULL,
+    kuma_inner_y REAL NOT NULL,
+    kuma_inner_z REAL NOT NULL,
+    kuma_outer_x REAL NOT NULL,
+    kuma_outer_y REAL NOT NULL,
+    kuma_outer_z REAL NOT NULL,
+    kuma_bucket INTEGER NOT NULL CHECK (kuma_bucket BETWEEN 1 AND 9),
+    kuma_inner_register TEXT NOT NULL,
+    kuma_outer_register TEXT NOT NULL,
+    kuma_yao_inner TEXT NOT NULL,
+    kuma_yao_outer TEXT NOT NULL,
+    kuma_hex_code INTEGER NOT NULL CHECK (kuma_hex_code BETWEEN 0 AND 63),
+    kuma_hex_ssot TEXT NOT NULL,
+    kuma_reason TEXT NOT NULL,
+    projected_at TEXT NOT NULL,
+    emit_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (emit_status IN ('pending', 'emitted', 'skipped', 'failed')),
+    emitted_at TEXT,
+    emitted_artifact TEXT,
+    UNIQUE (observation_id, router_version),
+    FOREIGN KEY (observation_id) REFERENCES observations(obs_id) ON DELETE CASCADE
+);
+"""
+
+3. Minimal Test Coverage to Pair With the Code Commit
+
+Once you write the migration + kuma status / kuma project / kuma emit implementation, add a fast pytest suite covering:
+
+    Idempotent migration & rollback: Running apply_migration() twice on an existing DB with observations rows succeeds with zero NULL inner coords; running .down.sql reverses cleanly.
+
+    Single 0.25x Y dampening & deterministic outer heat: Identical observations rows projected in different batches/orders produce identical kuma_inner_y, kuma_outer_y, kuma_bucket, and kuma_hex_ssot (no double dampening).
+
+    NULL quarantine vs. Register 9: A row with inner_x IS NULL is quarantined (quarantined_null_coords == 1, exit code 2) and never routed to Register 9, whereas (0.0, 0.0, 0.0) routes to Bucket 9 (INEFFABLE).
+
+    Collision-free emit grouping & source_obs_ids: Different seed_id / lane_key values with the same (kuma_bucket, kuma_hex_ssot) produce distinct 1_<slug>.yml files and accurate source_obs_ids.
