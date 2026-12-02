@@ -146,4 +146,189 @@ Use unprefixed inner_* / outer_* on observations (matching the migration) and ex
 
     Provenance (source_obs_ids): Store the sorted, deduplicated list of contributing observation IDs under _analysis_meta.source_obs_ids (e.g., ["obs_101", "obs_102"]), alongside bucket, hex_ssot, and xyz_tuple in _bagua_projection, so every Stage 1 artifact traces cleanly back to exact DB rows.
 
+Those six findings pinpoint every gap that would turn a doc-only contract into a buggy implementation if coded directly. Here is the exact closure for each of the six blockers so the migration, Kuma router, and CLI can be implemented unambiguously.
+1. Coordinate Semantics & Eliminating Double Y-Dampening
+
+    Raw vs. pre-dampened rule: observations.inner_x, observations.inner_y, observations.inner_z and observations.outer_x, observations.outer_y, observations.outer_z store raw/un-dampened [0.0, 1.0] axis intensities (0.0 for inactive axes, never NULL on valid rows).
+
+    Single point of 0.25x Y dampening: y_dampen (0.25) is applied only once, inside Kuma's projection function (y_eff = clamp(y_val * y_dampen, 0.0, 1.0)). Never pass pre-dampened Y into project() with y_dampen=0.25 again, and never store y_dampened as inner_y if project() multiplies by 0.25.
+
+    What y_dampen means at projection time: It is the projection multiplier (default 0.25) applied to raw Y (inner_y for inner posture, outer_y for outer heat) during Bagua classification. kuma_inner_y and kuma_outer_y in kuma_projections persist the effective (already-dampened) Y values used to compute the trigram/bucket.
+
+2. Deterministic Previous-Observation & Outer-Heat Rule
+
+    History scope & ordering: For any observation obs on seed_id, look only at prior observations sharing the same (target_id, seed_id) if obs.target_id IS NOT NULL, or the same seed_id with target_id IS NULL otherwise. Order strictly by:observed_at ASC, id ASC (taking the immediately preceding row with (observed_at, id) < (obs.observed_at, obs.id)).
+
+    Source of previous normalized values: Compute previous normalized axis values deterministically from the prior observations row's stored columns (score, y_raw, y_dampened / inner_y)—never from mutable/re-run kuma_projections rows—so identical observations tables always yield identical outer heat regardless of projection order or reruns.
+
+    Exact outer-heat math:
+
+        Let curr_raw be clamp(score, 0.0, 1.0) for X/Z, and clamp(coalesce(y_raw, score, 0.0), 0.0, 1.0) for Y. Let prev_raw be the matching axis's prior raw value (0.0 if no prior row exists).
+
+        delta_pos = max(0.0, curr_raw - prev_raw).
+
+        For axis == 'Y', dampen both level and positive delta by 0.25 (y_dampen):outer_y = clamp((0.6 * curr_raw + 0.4 * delta_pos) * y_dampen, 0.0, 1.0) (and outer_x = 0.0, outer_z = 0.0).
+
+        For axis == 'X': outer_x = clamp(0.6 * curr_raw + 0.4 * delta_pos, 0.0, 1.0) (outer_y = 0.0, outer_z = 0.0).
+
+        For axis == 'Z': outer_z = clamp(0.6 * curr_raw + 0.4 * delta_pos, 0.0, 1.0) (outer_x = 0.0, outer_y = 0.0).
+
+3. Canonical Column Names & kuma_projections DDL
+
+Standardize on one set of names across SQL, Python models, and docs:
+
+    Bucket: kuma_bucket (INTEGER NOT NULL, 1–9; 0 never emitted).
+
+    Registers (always text trigram/state names): kuma_inner_register and kuma_outer_register (TEXT NOT NULL, e.g. 'KUN', 'GEN', 'KAN', 'XUN', 'ZHEN', 'LI', 'DUI', 'QIAN', or 'INEFFABLE').
+
+    Hex: kuma_hex_code (INTEGER NOT NULL, 0–63) and kuma_hex_ssot (TEXT NOT NULL, e.g. '0x01[o:KUN/i:GEN]'). Use kuma_hex_ssot everywhere in code/manifests rather than alternating with kuma_hex_key.
+
+SQL
+
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS kuma_projections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    observation_id INTEGER NOT NULL,
+    router_version TEXT NOT NULL,
+    kuma_inner_x REAL NOT NULL,
+    kuma_inner_y REAL NOT NULL,
+    kuma_inner_z REAL NOT NULL,
+    kuma_outer_x REAL NOT NULL,
+    kuma_outer_y REAL NOT NULL,
+    kuma_outer_z REAL NOT NULL,
+    kuma_bucket INTEGER NOT NULL CHECK (kuma_bucket BETWEEN 1 AND 9),
+    kuma_inner_register TEXT NOT NULL,
+    kuma_outer_register TEXT NOT NULL,
+    kuma_yao_inner TEXT NOT NULL,
+    kuma_yao_outer TEXT NOT NULL,
+    kuma_hex_code INTEGER NOT NULL CHECK (kuma_hex_code BETWEEN 0 AND 63),
+    kuma_hex_ssot TEXT NOT NULL,
+    kuma_reason TEXT NOT NULL,
+    projected_at TEXT NOT NULL,
+    emit_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (emit_status IN ('pending', 'emitted', 'skipped', 'failed')),
+    emitted_at TEXT,
+    emitted_artifact TEXT,
+    UNIQUE (observation_id, router_version),
+    FOREIGN KEY (observation_id) REFERENCES observations(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_kuma_proj_obs_ver
+    ON kuma_projections (observation_id, router_version);
+
+CREATE INDEX IF NOT EXISTS idx_kuma_proj_emit_bucket
+    ON kuma_projections (emit_status, kuma_bucket);
+
+4. Guarded Migration & Rollback Wrapper
+
+In Python (or SQLite script runner), check PRAGMA table_info(observations) before issuing ALTER TABLE, add only missing columns, wrap the entire migration + backfill + post-backfill check in BEGIN IMMEDIATE / COMMIT with ROLLBACK on any error:
+Python
+
+EXPECTED_OBS_COLS = {
+    "inner_x": "REAL",
+    "inner_y": "REAL",
+    "inner_z": "REAL",
+    "outer_x": "REAL",
+    "outer_y": "REAL",
+    "outer_z": "REAL",
+}
+
+def apply_observations_migration(conn) -> None:
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(observations)").fetchall()}
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("BEGIN IMMEDIATE;")
+    try:
+        for col, col_type in EXPECTED_OBS_COLS.items():
+            if col not in existing:
+                conn.execute(f"ALTER TABLE observations ADD COLUMN {col} {col_type};")
+
+        conn.execute("""
+            UPDATE observations
+            SET
+                inner_x = CASE
+                    WHEN (SELECT s.axis FROM seeds s WHERE s.seed_id = observations.seed_id) = 'X'
+                    THEN MIN(1.0, MAX(0.0, COALESCE(score, 0.0)))
+                    ELSE 0.0
+                END,
+                inner_y = CASE
+                    WHEN (SELECT s.axis FROM seeds s WHERE s.seed_id = observations.seed_id) = 'Y'
+                    THEN MIN(1.0, MAX(0.0, COALESCE(y_raw, score, 0.0)))
+                    ELSE 0.0
+                END,
+                inner_z = CASE
+                    WHEN (SELECT s.axis FROM seeds s WHERE s.seed_id = observations.seed_id) = 'Z'
+                    THEN MIN(1.0, MAX(0.0, COALESCE(score, 0.0)))
+                    ELSE 0.0
+                END,
+                outer_x = COALESCE(outer_x, 0.0),
+                outer_y = COALESCE(outer_y, 0.0),
+                outer_z = COALESCE(outer_z, 0.0)
+            WHERE inner_x IS NULL OR inner_y IS NULL OR inner_z IS NULL
+               OR outer_x IS NULL OR outer_y IS NULL OR outer_z IS NULL;
+        """)
+
+        null_count = conn.execute("""
+            SELECT COUNT(*) FROM observations
+            WHERE inner_x IS NULL OR inner_y IS NULL OR inner_z IS NULL;
+        """).fetchone()[0]
+        if null_count > 0:
+            raise RuntimeError(f"Post-backfill validation failed: {null_count} NULL inner coords remain")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_obs_inner_xyz ON observations (inner_x, inner_y, inner_z);")
+        conn.execute("COMMIT;")
+    except Exception:
+        conn.execute("ROLLBACK;")
+        raise
+
+5. NULL / Quarantine Policy, CLI Semantics & Stage 1 Collisions
+
+    Unambiguous NULL inner coordinate rule: NULL in inner_x, inner_y, or inner_z is always an invalid/unmigrated coordinate—it never projects to Register 9 (INEFFABLE). Register 9 is reserved strictly for valid 0.0 coordinates (inner_x == 0.0 AND inner_y == 0.0 AND inner_z == 0.0).
+
+        In kuma status: reports null_coord_rows and exits with code 2 if > 0.
+
+        In kuma project: skips/quarantines rows with any NULL inner coordinate (incrementing quarantined_null_coords in the manifest and never writing a Register-9 projection for them), and exits with code 2 if any invalid/quarantined rows are encountered (1 on DB/IO failure, 0 when clean).
+
+    Collision-free Stage 1 filenames & grouping: Include a short deterministic hash of the group scope (seed_group / axis / source_obs_ids signature) in the slug when grouping, e.g.:1_<bucket>-<register>-<axis>-<short_hash>.yml (using hyphens only, never underscores after 1_). That way two separate batches or seed groups sharing (kuma_bucket, kuma_hex_ssot, axis) never overwrite each other's 1_<slug>.yml or emitted_artifact path.
+
+    Exact JSON manifest schemas:
+
+        project_manifest_<ts>.json:
+        JSON
+
+        {
+          "command": "project",
+          "router_version": "v1",
+          "generated_at": "2026-12-02T15:06:00Z",
+          "counts": {
+            "evaluated": 0,
+            "projected": 0,
+            "already_projected": 0,
+            "quarantined_null_coords": 0,
+            "errors": 0
+          },
+          "bucket_histogram": {"1": 0, "2": 0, "9": 0},
+          "quarantined_obs_ids": []
+        }
+
+        emit_manifest_<ts>.json:
+        JSON
+
+        {
+          "command": "emit",
+          "router_version": "v1",
+          "generated_at": "2026-12-02T15:06:00Z",
+          "emitted": [
+            {
+              "artifact_name": "1_2-gen-z-9f4a2c.yml",
+              "bucket": 2,
+              "register": "GEN",
+              "hex_ssot": "0x01[o:KUN/i:GEN]",
+              "source_obs_ids": [12, 19]
+            }
+          ],
+          "skipped_obs_ids": [],
+          "failed_obs_ids": []
+        }
+
         Route (0.0, 0.0, 0.0) to Register 9 (INEFFABLE) only when all three coordinates are explicitly 0.0 (true zero energy).
