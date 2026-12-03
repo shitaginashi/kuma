@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import sqlite3
-import tempfile
 import unittest
-from pathlib import Path
 
 from kuma.migrations import apply_migration, status_snapshot
 from kuma.projection import route
+from kuma.cli import build_parser
 
 
 def make_db() -> sqlite3.Connection:
@@ -40,7 +39,8 @@ class MigrationTests(unittest.TestCase):
         apply_migration(conn)
         apply_migration(conn)
         self.assertEqual(conn.execute("SELECT inner_z FROM observations WHERE obs_id=1").fetchone()[0], 0.8)
-        self.assertAlmostEqual(conn.execute("SELECT outer_z FROM observations WHERE obs_id=2").fetchone()[0], 0.64)
+        # 0.6 * 0.9 + 0.4 * max(0.0, 0.9 - 0.8) = 0.58
+        self.assertAlmostEqual(conn.execute("SELECT outer_z FROM observations WHERE obs_id=2").fetchone()[0], 0.58)
         self.assertEqual(status_snapshot(conn)["null_coord_rows"], 0)
         self.assertTrue(conn.execute("PRAGMA foreign_key_list(kuma_projections)").fetchall())
 
@@ -65,6 +65,20 @@ class ProjectionTests(unittest.TestCase):
     def test_invalid_coordinate_length_rejected(self):
         with self.assertRaises(ValueError):
             route((0, 0), (0, 0, 0))
+
+
+class CliParserTests(unittest.TestCase):
+    def test_options_after_subcommand_parse(self):
+        args = build_parser().parse_args([
+            "--data-root", "/tmp/data", "project", "--limit", "5", "--format", "json"
+        ])
+        self.assertEqual(args.data_root.as_posix(), "/tmp/data")
+        self.assertEqual(args.limit, 5)
+        self.assertEqual(args.format, "json")
+
+    def test_options_before_subcommand_parse(self):
+        args = build_parser().parse_args(["--format", "json", "status"])
+        self.assertEqual(args.format, "json")
 
 
 if __name__ == "__main__":
