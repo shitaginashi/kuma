@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import unittest
 
+from kuma.cli import _identity_digest, _projection_from_row, build_parser
 from kuma.migrations import apply_migration, status_snapshot
-from kuma.projection import route
-from kuma.cli import build_parser
+from kuma.projection import projection_record, route
 
 
 def make_db() -> sqlite3.Connection:
@@ -39,9 +40,9 @@ class MigrationTests(unittest.TestCase):
         apply_migration(conn)
         apply_migration(conn)
         self.assertEqual(conn.execute("SELECT inner_z FROM observations WHERE obs_id=1").fetchone()[0], 0.8)
-        # 0.6 * 0.9 + 0.4 * max(0.0, 0.9 - 0.8) = 0.58
         self.assertAlmostEqual(conn.execute("SELECT outer_z FROM observations WHERE obs_id=2").fetchone()[0], 0.58)
         self.assertEqual(status_snapshot(conn)["null_coord_rows"], 0)
+        self.assertIn("kuma_effective_inner_y", {r[1] for r in conn.execute("PRAGMA table_info(kuma_projections)")})
         self.assertTrue(conn.execute("PRAGMA foreign_key_list(kuma_projections)").fetchall())
 
     def test_transaction_rolls_back_on_invalid_schema(self):
@@ -53,10 +54,19 @@ class MigrationTests(unittest.TestCase):
 
 
 class ProjectionTests(unittest.TestCase):
-    def test_y_dampen_applied_once_at_classification(self):
-        result = route((0, 0.8, 0), (0, 0.8, 0), y_dampen=0.25)
-        self.assertEqual(result.yao_inner, (0, 0, 0))
-        self.assertEqual(result.bucket, 1)
+    def test_y_native_and_effective_floats_are_both_retained(self):
+        routed = route((0.65, 0.85, 0.1), (0.2, 0.8, 0.3), y_dampen=0.25)
+        record = projection_record(routed)
+        self.assertEqual(record["native"]["inner_xyz"], [0.65, 0.85, 0.1])
+        self.assertEqual(record["routed"]["inner_xyz"], [0.65, 0.2125, 0.1])
+        self.assertEqual(record["routed"]["outer_xyz"], [0.2, 0.2, 0.3])
+        self.assertIn("inner", record["bagua"])
+        self.assertIn("outer", record["bagua"])
+        self.assertIn("hex", record)
+
+    def test_projection_record_is_json_round_trip_safe(self):
+        record = projection_record(route((0.2, 0.8, 0.2), (0.7, 0.3, 0.2)))
+        self.assertEqual(json.loads(json.dumps(record)), record)
 
     def test_only_explicit_all_zero_routes_bucket_nine(self):
         self.assertEqual(route((0, 0, 0), (0, 0, 0)).bucket, 9)
@@ -66,12 +76,16 @@ class ProjectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             route((0, 0), (0, 0, 0))
 
+    def test_identity_digest_changes_with_projection_floats(self):
+        a = projection_record(route((0.2, 0.8, 0.2), (0.7, 0.3, 0.2)))
+        b = projection_record(route((0.2, 0.81, 0.2), (0.7, 0.3, 0.2)))
+        self.assertNotEqual(_identity_digest(a, observation_id=1, lane="feel"),
+                            _identity_digest(b, observation_id=1, lane="feel"))
+
 
 class CliParserTests(unittest.TestCase):
     def test_options_after_subcommand_parse(self):
-        args = build_parser().parse_args([
-            "--data-root", "/tmp/data", "project", "--limit", "5", "--format", "json"
-        ])
+        args = build_parser().parse_args(["--data-root", "/tmp/data", "project", "--limit", "5", "--format", "json"])
         self.assertEqual(args.data_root.as_posix(), "/tmp/data")
         self.assertEqual(args.limit, 5)
         self.assertEqual(args.format, "json")

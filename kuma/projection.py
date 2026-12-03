@@ -18,12 +18,16 @@ def clamp(value: float) -> float:
     return min(1.0, max(0.0, float(value)))
 
 
-def _bits(coords: Sequence[float], y_dampen: float) -> tuple[int, int, int]:
+def _effective(coords: Sequence[float], y_dampen: float) -> tuple[float, float, float]:
     if len(coords) != 3:
         raise ValueError("XYZ coordinates must contain exactly three values")
-    effective = [clamp(float(v)) for v in coords]
-    effective[1] = clamp(effective[1] * y_dampen)
-    return tuple(int(v >= 0.5) for v in effective)  # type: ignore[return-value]
+    values = [clamp(float(v)) for v in coords]
+    values[1] = clamp(values[1] * y_dampen)
+    return tuple(values)  # type: ignore[return-value]
+
+
+def _bits(coords: Sequence[float]) -> tuple[int, int, int]:
+    return tuple(int(clamp(float(v)) >= 0.5) for v in coords)  # type: ignore[return-value]
 
 
 def _zero(coords: Sequence[float]) -> bool:
@@ -32,8 +36,13 @@ def _zero(coords: Sequence[float]) -> bool:
 
 @dataclass(frozen=True)
 class Route:
+    # Native values are normalized/clamped but not transformed.
     inner: tuple[float, float, float]
     outer: tuple[float, float, float]
+    # Effective values after the routing transform; retained for audit/read-back.
+    effective_inner: tuple[float, float, float]
+    effective_outer: tuple[float, float, float]
+    y_dampen: float
     bucket: int
     inner_register: str
     outer_register: str
@@ -51,11 +60,31 @@ def route(inner: Sequence[float], outer: Sequence[float], *, y_dampen: float = 0
         raise ValueError("inner and outer coordinates must each have three values")
     inner_raw = tuple(clamp(float(v)) for v in inner)
     outer_raw = tuple(clamp(float(v)) for v in outer)
-    ibits, obits = _bits(inner_raw, y_dampen), _bits(outer_raw, y_dampen)
+    effective_inner = _effective(inner_raw, y_dampen)
+    effective_outer = _effective(outer_raw, y_dampen)
+    ibits, obits = _bits(effective_inner), _bits(effective_outer)
     ir = "INEFFABLE" if _zero(inner_raw) else REGISTER_BY_BITS[ibits]
     or_ = "INEFFABLE" if _zero(outer_raw) else REGISTER_BY_BITS[obits]
     bucket = 9 if _zero(inner_raw) else BUCKET_BY_REGISTER[ir]
     code = sum(bit << (5 - index) for index, bit in enumerate((*obits, *ibits)))
     ssot = f"0x{code:02x}[o:{or_}/i:{ir}]"
     reason = "true zero-energy coordinates" if bucket == 9 else "axis-projected normalized coordinates"
-    return Route(inner_raw, outer_raw, bucket, ir, or_, ibits, obits, code, ssot, reason)
+    return Route(inner_raw, outer_raw, effective_inner, effective_outer, y_dampen, bucket,
+                 ir, or_, ibits, obits, code, ssot, reason)
+
+
+def projection_record(routed: Route) -> dict[str, object]:
+    """Serializable read/write record; registers are structural, never semantic labels."""
+    return {
+        "router_version": ROUTER_VERSION,
+        "native": {"inner_xyz": list(routed.inner), "outer_xyz": list(routed.outer)},
+        "routed": {"inner_xyz": list(routed.effective_inner), "outer_xyz": list(routed.effective_outer),
+                   "y_dampen": routed.y_dampen},
+        "bagua": {
+            "bucket": routed.bucket,
+            "inner": {"register": routed.inner_register, "yao": list(routed.yao_inner)},
+            "outer": {"register": routed.outer_register, "yao": list(routed.yao_outer)},
+        },
+        "hex": {"code": routed.hex_code, "ssot": routed.hex_ssot},
+        "reason": routed.reason,
+    }

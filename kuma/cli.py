@@ -13,7 +13,7 @@ from typing import Any
 import yaml
 
 from .migrations import apply_migration, status_snapshot
-from .projection import ROUTER_VERSION, route
+from .projection import ROUTER_VERSION, projection_record, route
 
 EXIT_RUNTIME = 1
 EXIT_VALIDATION = 2
@@ -21,10 +21,7 @@ EXIT_DB = 22
 
 
 def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
-    if readonly:
-        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
-    else:
-        conn = sqlite3.connect(path, timeout=5.0)
+    conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro" if readonly else path, uri=readonly, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
@@ -40,10 +37,8 @@ def _manifest(args: argparse.Namespace, data: dict[str, Any]) -> None:
     data.setdefault("command", args.command)
     data.setdefault("router_version", ROUTER_VERSION)
     data.setdefault("generated_at", _timestamp())
-    if args.format == "json":
-        print(json.dumps(data, sort_keys=True))
-    else:
-        print(yaml.safe_dump(data, sort_keys=False, allow_unicode=True).rstrip())
+    print(json.dumps(data, sort_keys=True) if args.format == "json" else
+          yaml.safe_dump(data, sort_keys=False, allow_unicode=True).rstrip())
 
 
 def _coords(row: sqlite3.Row, prefix: str) -> tuple[float, float, float]:
@@ -51,6 +46,26 @@ def _coords(row: sqlite3.Row, prefix: str) -> tuple[float, float, float]:
     if any(v is None for v in vals):
         raise ValueError(f"observation {row['obs_id']} has NULL {prefix} coordinates")
     return tuple(float(v) for v in vals)  # type: ignore[return-value]
+
+
+def _projection_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    def triple(prefix: str) -> list[float]:
+        values = [row[f"{prefix}_{axis}"] for axis in "xyz"]
+        if any(value is None for value in values):
+            raise ValueError(f"projection {row['id']} has incomplete {prefix} FLOAT coordinates")
+        return [float(value) for value in values]
+
+    return {
+        "router_version": row["router_version"],
+        "native": {"inner_xyz": triple("kuma_inner"), "outer_xyz": triple("kuma_outer")},
+        "routed": {"inner_xyz": triple("kuma_effective_inner"),
+                   "outer_xyz": triple("kuma_effective_outer"), "y_dampen": float(row["kuma_y_dampen"])},
+        "bagua": {"bucket": int(row["kuma_bucket"]),
+                  "inner": {"register": row["kuma_inner_register"], "yao": [int(x) for x in row["kuma_yao_inner"].split(",")]},
+                  "outer": {"register": row["kuma_outer_register"], "yao": [int(x) for x in row["kuma_yao_outer"].split(",")]}},
+        "hex": {"code": int(row["kuma_hex_code"]), "ssot": row["kuma_hex_ssot"]},
+        "reason": row["kuma_reason"],
+    }
 
 
 def do_status(args: argparse.Namespace) -> int:
@@ -77,8 +92,6 @@ def do_project(args: argparse.Namespace) -> int:
         apply_migration(conn)
         axis_filter = " AND s.axis=?" if args.axis else ""
         params: list[Any] = []
-        # SCORED is the earliest explicit DB lifecycle state that can be routed;
-        # PENDING remains unresolved until upstream scoring/trend qualification.
         sql = """SELECT o.*, s.axis, s.lane, s.y_dampen FROM observations o
                  JOIN seeds s USING(seed_id) WHERE o.status='SCORED'""" + axis_filter + " ORDER BY o.observed_at,o.obs_id LIMIT ?"
         if args.axis:
@@ -110,10 +123,14 @@ def do_project(args: argparse.Namespace) -> int:
                               (row["obs_id"], ROUTER_VERSION))
             conn.execute("""INSERT INTO kuma_projections (
                 observation_id,router_version,kuma_inner_x,kuma_inner_y,kuma_inner_z,
-                kuma_outer_x,kuma_outer_y,kuma_outer_z,kuma_bucket,kuma_inner_register,
-                kuma_outer_register,kuma_yao_inner,kuma_yao_outer,kuma_hex_code,kuma_hex_ssot,
-                kuma_reason,projected_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (row["obs_id"], ROUTER_VERSION, *routed.inner, *routed.outer, routed.bucket,
+                kuma_outer_x,kuma_outer_y,kuma_outer_z,
+                kuma_effective_inner_x,kuma_effective_inner_y,kuma_effective_inner_z,
+                kuma_effective_outer_x,kuma_effective_outer_y,kuma_effective_outer_z,kuma_y_dampen,
+                kuma_bucket,kuma_inner_register,kuma_outer_register,kuma_yao_inner,kuma_yao_outer,
+                kuma_hex_code,kuma_hex_ssot,kuma_reason,projected_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (row["obs_id"], ROUTER_VERSION, *routed.inner, *routed.outer,
+                 *routed.effective_inner, *routed.effective_outer, routed.y_dampen, routed.bucket,
                  routed.inner_register, routed.outer_register, ",".join(map(str, routed.yao_inner)),
                  ",".join(map(str, routed.yao_outer)), routed.hex_code, routed.hex_ssot,
                  routed.reason, _timestamp()))
@@ -135,8 +152,13 @@ def do_project(args: argparse.Namespace) -> int:
 
 
 def _slug(value: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
-    return slug or "precursor"
+    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-") or "precursor"
+
+
+def _identity_digest(projection: dict[str, Any], *, observation_id: int, lane: str) -> str:
+    canonical = json.dumps({"observation_id": observation_id, "lane": lane, "projection": projection},
+                           sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:10]
 
 
 def do_emit(args: argparse.Namespace) -> int:
@@ -148,7 +170,7 @@ def do_emit(args: argparse.Namespace) -> int:
         conn = _connect(args.db)
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kuma_projections'").fetchone():
             raise RuntimeError("kuma_projections is not migrated")
-        query = """SELECT p.*,o.seed_id,s.axis,s.lane, t.text_excerpt,t.url
+        query = """SELECT p.*,o.seed_id,s.axis,s.lane,t.text_excerpt,t.url
                    FROM kuma_projections p JOIN observations o ON o.obs_id=p.observation_id
                    JOIN seeds s USING(seed_id) JOIN targets t ON t.target_id=o.target_id
                    WHERE p.emit_status='pending'"""
@@ -169,11 +191,10 @@ def do_emit(args: argparse.Namespace) -> int:
         for row in rows:
             obs_id = int(row["observation_id"])
             lane = str(row["lane"] or row["seed_id"] or row["axis"])
-            group_key = (row["kuma_bucket"], row["kuma_hex_ssot"], lane)
-            # Keep each row's provenance isolated; deterministic scope hash prevents
-            # filename collisions across otherwise-identical routing values.
-            sig = hashlib.sha256(f"{group_key}:{obs_id}".encode()).hexdigest()[:6]
-            precursor_id = args.precursor_id or _slug(f"{row['kuma_bucket']}-{row['kuma_inner_register']}-{row['axis']}-{lane}-{sig}")
+            record = _projection_from_row(row)
+            digest = _identity_digest(record, observation_id=obs_id, lane=lane)
+            precursor_id = args.precursor_id or _slug(
+                f"{record['bagua']['bucket']}-{record['bagua']['inner']['register']}-{record['hex']['code']}-{row['axis']}-{lane}-{digest}")
             if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", precursor_id):
                 raise ValueError("precursor id must be lowercase hyphenated alphanumeric")
             filename = f"1_{precursor_id}.yml"
@@ -181,31 +202,26 @@ def do_emit(args: argparse.Namespace) -> int:
             doc = {
                 "schema": "ds0p_precursor_v1", "stage": 1, "id": precursor_id,
                 "motif": precursor_id, "surface": str(row["url"] or "unknown"), "milestone": "raw",
-                "body": str(row["text_excerpt"] or ""),
-                "quote_cue": {"library": None, "key": None},
-                "_bagua_projection": {"bucket": row["kuma_bucket"], "inner_register": row["kuma_inner_register"],
-                    "outer_register": row["kuma_outer_register"], "hex_ssot": row["kuma_hex_ssot"],
-                    "hex_code": row["kuma_hex_code"], "yao_inner": row["kuma_yao_inner"], "yao_outer": row["kuma_yao_outer"]},
-                "_analysis_meta": {"source_obs_ids": [obs_id], "seed_id": row["seed_id"], "lane": lane,
-                                   "axis": row["axis"], "mock": False},
+                "body": str(row["text_excerpt"] or ""), "quote_cue": {"library": None, "key": None},
+                "_bagua_projection": record,
+                "_analysis_meta": {"source_obs_ids": [obs_id], "seed_id": row["seed_id"],
+                                   "lane": lane, "axis": row["axis"], "mock": False,
+                                   "projection_identity_sha256_10": digest},
                 "_gates": {"allow_template_to_publish": False, "web_sense_eligible": False},
                 "publication_status": "internal_only",
             }
             content = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True).encode("utf-8")
-            digest = hashlib.sha256(content).hexdigest()
+            artifact_digest = hashlib.sha256(content).hexdigest()
             if args.dry_run:
                 skipped.append(obs_id)
             else:
                 path.write_bytes(content)
                 conn.execute("UPDATE kuma_projections SET emit_status='emitted',emitted_at=?,emitted_artifact=? WHERE id=?",
                              (_timestamp(), str(path), row["id"]))
-                emitted.append({"artifact_name": filename, "path": str(path), "sha256": digest,
-                                "bucket": row["kuma_bucket"], "register": row["kuma_inner_register"],
-                                "hex_ssot": row["kuma_hex_ssot"], "source_obs_ids": [obs_id]})
-        if args.dry_run:
-            conn.rollback()
-        else:
-            conn.commit()
+                emitted.append({"artifact_name": filename, "path": str(path), "sha256": artifact_digest,
+                                "bucket": record["bagua"]["bucket"], "hex": record["hex"],
+                                "projection_identity_sha256_10": digest, "source_obs_ids": [obs_id]})
+        conn.rollback() if args.dry_run else conn.commit()
         _manifest(args, {"dry_run": args.dry_run, "emitted": emitted, "skipped_obs_ids": skipped,
                          "failed_obs_ids": [], "publication": "all emitted artifacts are internal-only; Kuma never grants publish eligibility"})
         return 0
@@ -220,15 +236,17 @@ def do_emit(args: argparse.Namespace) -> int:
 
 
 def do_mock(args: argparse.Namespace) -> int:
-    """Generate an explicitly simulated Stage 1 fixture without touching the DB."""
+    """Generate a deterministic, explicitly synthetic projection fixture without a DB."""
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ident = args.precursor_id or "kuma-mock-fixture"
     if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", ident):
         print("precursor id must be lowercase hyphenated alphanumeric", file=sys.stderr)
         return EXIT_VALIDATION
+    routed = route((0.2, 0.8, 0.2), (0.7, 0.3, 0.2), y_dampen=0.25)
+    record = projection_record(routed)
     doc = {"schema": "ds0p_precursor_v1", "stage": 1, "id": ident, "motif": "mock",
            "surface": "unknown", "milestone": "raw", "body": "Synthetic Kuma fixture for downstream integration tests.",
-           "quote_cue": {"library": None, "key": None}, "_bagua_projection": {"mode": "mock_fixture"},
+           "quote_cue": {"library": None, "key": None}, "_bagua_projection": record,
            "_analysis_meta": {"source_obs_ids": [], "mock": True, "router_version": ROUTER_VERSION},
            "_gates": {"allow_template_to_publish": False, "web_sense_eligible": False},
            "publication_status": "internal_only"}
@@ -259,7 +277,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("status", "project", "emit", "mock"):
         child = sub.add_parser(name)
-        # Accept the documented options both before and after the subcommand.
         _add_common_options(child, suppress_defaults=True)
     return parser
 
