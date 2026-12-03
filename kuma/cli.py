@@ -71,6 +71,7 @@ def do_project(args: argparse.Namespace) -> int:
     if not args.db.is_file():
         print(f"database not found: {args.db}", file=sys.stderr)
         return 20
+    conn: sqlite3.Connection | None = None
     try:
         conn = _connect(args.db)
         apply_migration(conn)
@@ -124,17 +125,13 @@ def do_project(args: argparse.Namespace) -> int:
                          "eligibility_note": "Only SCORED rows are considered; PENDING rows are never resolved by Kuma."})
         return EXIT_VALIDATION if quarantined else 0
     except (sqlite3.Error, RuntimeError) as exc:
-        try:
+        if conn is not None:
             conn.rollback()
-        except Exception:
-            pass
         print(str(exc), file=sys.stderr)
         return EXIT_DB
     finally:
-        try:
+        if conn is not None:
             conn.close()
-        except Exception:
-            pass
 
 
 def _slug(value: str) -> str:
@@ -146,6 +143,7 @@ def do_emit(args: argparse.Namespace) -> int:
     if not args.db.is_file():
         print(f"database not found: {args.db}", file=sys.stderr)
         return 20
+    conn: sqlite3.Connection | None = None
     try:
         conn = _connect(args.db)
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kuma_projections'").fetchone():
@@ -172,8 +170,8 @@ def do_emit(args: argparse.Namespace) -> int:
             obs_id = int(row["observation_id"])
             lane = str(row["lane"] or row["seed_id"] or row["axis"])
             group_key = (row["kuma_bucket"], row["kuma_hex_ssot"], lane)
-            # Contract groups by bucket/hex/lane; bounded CLI emits each selected row
-            # as a unique artifact to preserve exact provenance and avoid partial groups.
+            # Keep each row's provenance isolated; deterministic scope hash prevents
+            # filename collisions across otherwise-identical routing values.
             sig = hashlib.sha256(f"{group_key}:{obs_id}".encode()).hexdigest()[:6]
             precursor_id = args.precursor_id or _slug(f"{row['kuma_bucket']}-{row['kuma_inner_register']}-{row['axis']}-{lane}-{sig}")
             if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", precursor_id):
@@ -212,17 +210,13 @@ def do_emit(args: argparse.Namespace) -> int:
                          "failed_obs_ids": [], "publication": "all emitted artifacts are internal-only; Kuma never grants publish eligibility"})
         return 0
     except (sqlite3.Error, RuntimeError, ValueError, OSError) as exc:
-        try:
+        if conn is not None:
             conn.rollback()
-        except Exception:
-            pass
         print(str(exc), file=sys.stderr)
         return EXIT_VALIDATION if isinstance(exc, ValueError) else EXIT_DB
     finally:
-        try:
+        if conn is not None:
             conn.close()
-        except Exception:
-            pass
 
 
 def do_mock(args: argparse.Namespace) -> int:
@@ -245,20 +239,28 @@ def do_mock(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_common_options(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    default = argparse.SUPPRESS if suppress_defaults else None
+    parser.add_argument("--data-root", type=Path, default=default if suppress_defaults else Path("/home/kuro/data"))
+    parser.add_argument("--out-dir", type=Path, default=default)
+    parser.add_argument("--limit", type=int, default=default if suppress_defaults else 5)
+    parser.add_argument("--register", type=int, choices=range(1, 9), default=default)
+    parser.add_argument("--axis", choices=("X", "Y", "Z"), default=default)
+    parser.add_argument("--precursor-id", default=default)
+    parser.add_argument("--dry-run", action="store_true", default=default if suppress_defaults else False)
+    parser.add_argument("--format", choices=("yaml", "json"), default=default if suppress_defaults else "yaml")
+    parser.add_argument("--force", action="store_true", default=default if suppress_defaults else False,
+                        help="Recompute this router version's projection; never bypasses publication gates")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kuma")
-    parser.add_argument("--data-root", type=Path, default=Path("/home/kuro/data"))
-    parser.add_argument("--out-dir", type=Path)
-    parser.add_argument("--limit", type=int, default=5)
-    parser.add_argument("--register", type=int, choices=range(1, 9))
-    parser.add_argument("--axis", choices=("X", "Y", "Z"))
-    parser.add_argument("--precursor-id")
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--format", choices=("yaml", "json"), default="yaml")
-    parser.add_argument("--force", action="store_true", help="Recompute this router version's projection; never bypasses publication gates")
+    _add_common_options(parser)
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("status", "project", "emit", "mock"):
-        sub.add_parser(name)
+        child = sub.add_parser(name)
+        # Accept the documented options both before and after the subcommand.
+        _add_common_options(child, suppress_defaults=True)
     return parser
 
 
