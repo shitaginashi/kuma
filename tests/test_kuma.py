@@ -68,6 +68,36 @@ class ProjectionTests(unittest.TestCase):
         record = projection_record(route((0.2, 0.8, 0.2), (0.7, 0.3, 0.2)))
         self.assertEqual(json.loads(json.dumps(record)), record)
 
+    def test_four_y_sensitive_bagua_shapes_preserve_native_and_routed_states(self):
+        # The raw shape and the Y-dampened routing result are both evaluated;
+        # labels are deliberately absent because registers describe structure.
+        cases = (
+            # Native register, routed register, native/effective six-bit hex.
+            ((0.1, 0.85, 0.1), "KAN", "KUN", 18, 0),
+            ((0.1, 0.85, 0.85), "XUN", "GEN", 27, 9),
+            ((0.85, 0.85, 0.1), "DUI", "ZHEN", 54, 36),
+            ((0.85, 0.85, 0.85), "QIAN", "LI", 63, 45),
+        )
+        for coords, native_register, routed_register, native_hex, routed_hex in cases:
+            with self.subTest(native_register=native_register):
+                native = route(coords, coords, y_dampen=1.0)
+                routed = route(coords, coords, y_dampen=0.25)
+                self.assertEqual(native.inner_register, native_register)
+                self.assertEqual(native.outer_register, native_register)
+                self.assertEqual(native.hex_code, native_hex)
+                self.assertEqual(routed.inner_register, routed_register)
+                self.assertEqual(routed.outer_register, routed_register)
+                self.assertEqual(routed.hex_code, routed_hex)
+                self.assertEqual(routed.inner, coords)
+                self.assertEqual(routed.outer, coords)
+                self.assertAlmostEqual(routed.effective_inner[1], coords[1] * 0.25)
+                self.assertAlmostEqual(routed.effective_outer[1], coords[1] * 0.25)
+                record = projection_record(routed)
+                self.assertEqual(record["native"]["inner_xyz"], list(coords))
+                self.assertEqual(record["routed"]["inner_xyz"][1], coords[1] * 0.25)
+                self.assertEqual(record["bagua"]["inner"]["register"], routed_register)
+                self.assertEqual(record["hex"]["code"], routed_hex)
+
     def test_only_explicit_all_zero_routes_bucket_nine(self):
         self.assertEqual(route((0, 0, 0), (0, 0, 0)).bucket, 9)
         self.assertNotEqual(route((0, 0, 0.001), (0, 0, 0)).bucket, 9)
